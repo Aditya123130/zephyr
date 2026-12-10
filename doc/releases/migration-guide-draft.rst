@@ -1682,6 +1682,14 @@ Networking
   :kconfig:option:`CONFIG_WEBSOCKET_DEDICATED_HEAP`, fails to link. Such applications need to set
   :kconfig:option:`CONFIG_HEAP_MEM_POOL_SIZE`.
 
+* The DHCPv4 client now keeps the initial random delay of up to
+  :kconfig:option:`CONFIG_NET_DHCPV4_INITIAL_DELAY_MAX` seconds (RFC 2131 section 4.4.1) when
+  the interface comes up after :c:func:`net_dhcpv4_start` was called. Applications on Ethernet,
+  PPP, USB or other interfaces that start DHCPv4 before the link is up no longer send the first
+  DISCOVER as soon as the link comes up. Applications using :ref:`net_config_interface` are not
+  affected, because it waits for the interface to come up before starting DHCPv4. A client that
+  already had a lease still recovers immediately when the interface comes back.
+
 Ethernet
 ========
 
