@@ -2179,6 +2179,11 @@ int airoc_wifi_wpa_supp_deauthenticate(void *if_priv, const char *addr, unsigned
 	}
 	data->is_sta_connected = false;
 
+	/* No DEAUTH_IND or DISASSOC_IND follows a local disconnect. */
+	if (!data->is_ap_up) {
+		net_if_dormant_on(data->iface);
+	}
+
 	return ret;
 }
 
