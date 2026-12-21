@@ -51,6 +51,9 @@
 #define DHCP_OFF  (ETH_LEN + IP_LEN + UDP_LEN)
 #define OPT_OFF   (DHCP_OFF + BOOTP_LEN + 4)
 
+/* Last byte of the lease time in the options of a reply. */
+#define LEASE_OFF 14
+
 #define NUM_IFACES 4
 
 /* Wi-Fi management starts the client on connect, and HostAP on a roam. */
@@ -71,6 +74,9 @@ static atomic_t discovers;
 static atomic_t requests;
 static atomic_t sent_while_dormant;
 static atomic_t port_calls;
+static atomic_t if_downs;
+static atomic_t if_ups;
+static uint8_t lease_time = 200;
 static atomic_t fail_port;
 static atomic_t delay_port;
 static atomic_t mark_ft;
@@ -81,7 +87,7 @@ static K_SEM_DEFINE(disc_sem, 0, 1);
 static K_SEM_DEFINE(ap_sem, 0, 2);
 static K_SEM_DEFINE(bound_sem, 0, 1);
 static K_SEM_DEFINE(port_sem, 0, 1);
-static struct net_mgmt_event_callback ip_cb, wifi_cb;
+static struct net_mgmt_event_callback ip_cb, if_cb, wifi_cb;
 
 int __real_hwsim_medium_xmit(uint8_t src_idx, const uint8_t *frame, uint16_t len, bool is_mgmt);
 int __wrap_hwsim_medium_xmit(uint8_t src_idx, const uint8_t *frame, uint16_t len, bool is_mgmt);
@@ -101,13 +107,14 @@ static uint16_t ip_checksum(const uint8_t *hdr)
 	return (uint16_t)~sum;
 }
 
+static const uint8_t server[] = {192, 0, 2, 1};
+
 static void dhcp_reply(const uint8_t *req, uint8_t type)
 {
-	static const uint8_t server[] = {192, 0, 2, 1};
 	static const uint8_t client[] = {192, 0, 2, 10};
 	/* Message type, server identifier, lease time, netmask, end. */
 	static const uint8_t options[] = {
-		53, 1, 0, 54, 4, 192, 0, 2, 1, 51, 4, 0, 0, 14, 16, 1, 4, 255, 255, 255, 0, 255,
+		53, 1, 0, 54, 4, 192, 0, 2, 1, 51, 4, 0, 0, 0, 0, 1, 4, 255, 255, 255, 0, 255,
 	};
 	static uint8_t buf[OPT_OFF + 32];
 	uint8_t *ip = &buf[ETH_LEN];
@@ -142,6 +149,31 @@ static void dhcp_reply(const uint8_t *req, uint8_t type)
 
 	memcpy(opt, options, sizeof(options));
 	opt[2] = type;
+	opt[LEASE_OFF] = lease_time;
+
+	(void)__real_hwsim_medium_xmit(ap1_idx, buf, sizeof(buf), false);
+}
+
+/* Renewals are sent to the server address, which has to be resolved first. */
+static void arp_reply(const uint8_t *req, uint16_t len)
+{
+	const uint8_t *mac = net_if_get_link_addr(ap1)->addr;
+	uint8_t buf[ETH_LEN + 28];
+	uint8_t *arp = &buf[ETH_LEN];
+
+	if (len < sizeof(buf) || sys_get_be16(&req[12]) != NET_ETH_PTYPE_ARP ||
+	    sys_get_be16(&req[ETH_LEN + 6]) != 1 ||
+	    memcmp(&req[ETH_LEN + 24], server, sizeof(server)) != 0) {
+		return;
+	}
+
+	memcpy(buf, req, sizeof(buf));
+	memcpy(buf, &req[6], 6);
+	memcpy(&buf[6], mac, 6);
+	sys_put_be16(2, &arp[6]);
+	memcpy(&arp[8], mac, 6);
+	memcpy(&arp[14], server, sizeof(server));
+	memcpy(&arp[18], &req[ETH_LEN + 8], 10);
 
 	(void)__real_hwsim_medium_xmit(ap1_idx, buf, sizeof(buf), false);
 }
@@ -178,6 +210,7 @@ int __wrap_hwsim_medium_xmit(uint8_t src_idx, const uint8_t *frame, uint16_t len
 
 	type = dhcp_type(frame, len);
 	if (type == 0) {
+		arp_reply(frame, len);
 		return ret;
 	}
 	if (net_if_is_dormant(sta)) {
@@ -265,6 +298,20 @@ static void ip_handler(struct net_mgmt_event_callback *cb, uint64_t event, struc
 		atomic_inc(&dhcp_starts);
 	} else if (event == NET_EVENT_IPV4_DHCP_BOUND) {
 		k_sem_give(&bound_sem);
+	}
+}
+
+static void if_handler(struct net_mgmt_event_callback *cb, uint64_t event, struct net_if *iface)
+{
+	ARG_UNUSED(cb);
+
+	if (iface != sta) {
+		return;
+	}
+	if (event == NET_EVENT_IF_DOWN) {
+		atomic_inc(&if_downs);
+	} else if (event == NET_EVENT_IF_UP) {
+		atomic_inc(&if_ups);
 	}
 }
 
@@ -361,6 +408,8 @@ static void clear_counts(void)
 	atomic_clear(&requests);
 	atomic_clear(&sent_while_dormant);
 	atomic_clear(&port_calls);
+	atomic_clear(&if_downs);
+	atomic_clear(&if_ups);
 }
 
 static void check_counts(const char *what, long starts, long discover, long request)
@@ -472,6 +521,8 @@ static void *suite_setup(void)
 	net_mgmt_init_event_callback(&ip_cb, ip_handler,
 				     NET_EVENT_IPV4_DHCP_START | NET_EVENT_IPV4_DHCP_BOUND);
 	net_mgmt_add_event_callback(&ip_cb);
+	net_mgmt_init_event_callback(&if_cb, if_handler, NET_EVENT_IF_DOWN | NET_EVENT_IF_UP);
+	net_mgmt_add_event_callback(&if_cb);
 	net_mgmt_init_event_callback(&wifi_cb, wifi_handler,
 				     NET_EVENT_WIFI_CONNECT_RESULT |
 					     NET_EVENT_WIFI_DISCONNECT_RESULT |
@@ -497,6 +548,7 @@ static void before(void *fixture)
 	atomic_clear(&fail_port);
 	atomic_clear(&delay_port);
 	atomic_clear(&mark_ft);
+	lease_time = 200;
 	connect_start(PSK);
 	zassert_ok(k_sem_take(&conn_sem, EVENT_TIMEOUT), "No connect result");
 	disconnect();
@@ -539,14 +591,28 @@ ZTEST(wifi_dhcp_lifecycle, test_reconnect)
 {
 	connect_bound();
 
-	for (int i = 0; i < 2; i++) {
+	for (int i = 0; i < 5; i++) {
+		clear_counts();
 		disconnect();
 		zassert_equal(sta->config.dhcpv4.state, NET_DHCPV4_INIT_REBOOT,
 			      "Lease kept while disconnected");
-		clear_counts();
 		connect_bound();
 		check_counts("reconnect", 0, 0, 1);
+		zexpect_equal(atomic_get(&if_downs), 1, "IF_DOWN events");
+		zexpect_equal(atomic_get(&if_ups), 1, "IF_UP events");
 	}
+}
+
+/* The lease taken over by the INIT-REBOOT request is renewed at half its time. */
+ZTEST(wifi_dhcp_lifecycle, test_renew_after_reconnect)
+{
+	connect_bound();
+	disconnect();
+	clear_counts();
+	lease_time = 20;
+	connect_bound();
+	check_counts("reconnect and renew", 0, 0, 2);
+	zassert_equal(sta->config.dhcpv4.state, NET_DHCPV4_BOUND, "Lease lost");
 }
 
 ZTEST(wifi_dhcp_lifecycle, test_repeated_disconnect)

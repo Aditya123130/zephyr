@@ -18,10 +18,12 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # A: upstream main, unmodified. B: PR 124813. C: PR 124813 + companion commits + AIROC link-loss and bflb disconnect fixes.
+  # A: upstream main, unmodified. B: PR 124813 as published. C: PR 124813 with the requested changes, HostAP from its own west.yml.
   ZEPHYR_A: 0b2eef3fa26e079cbc33f09088ba6bdafaa8abfd
   ZEPHYR_B: fcb2c38d4d39d057b4179dfc05bd46e6fd857506
-  ZEPHYR_C: a9ef9a27c2227506c9462f4604c36c2eac307d0e
+  ZEPHYR_C: 744fa41f26c110043e31b6d790bb9c3f534bb4a4
+  # Single commit with the device lookup fix, same change as PR 121937.
+  ZEPHYR_DEVFIX: a9ef9a27c2227506c9462f4604c36c2eac307d0e
   # HostAP pinned by Zephyr, PR 181 candidate, PR 193 candidate.
   HOSTAP_PIN: 24ff52376456c47d0747f575d288269936c61d59
   HOSTAP_181: 51da6eaea3aebb730ea7d5f793132de8dccc9ff8
@@ -41,6 +43,15 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - {id: nxp-rw612-nosupp, tc: arm-zephyr-eabi, board: frdm_rw612, hal: hal_nxp, args: ''}
+          - {id: nxp-rw612-supp, tc: arm-zephyr-eabi, board: frdm_rw612, hal: hal_nxp, args: '-DCONFIG_WIFI_NM_WPA_SUPPLICANT=y'}
+          - {id: nxp-iw416-supp, tc: arm-zephyr-eabi, board: 'mimxrt1060_evk@C/mimxrt1062/qspi', hal: hal_nxp, args: '-DSHIELD=nxp_m2_1xk_wifi_bt -DCONFIG_WIFI_NM_WPA_SUPPLICANT=y'}
+          - {id: airoc-native-cyw55500, tc: arm-zephyr-eabi, board: kit_pse84_eval/pse846gps2dbzc4a/m55, hal: hal_infineon, args: '-DCONFIG_WIFI_AIROC_NATIVE=y'}
+          - {id: airoc-native-cyw43439, tc: arm-zephyr-eabi, board: cy8ckit_062s2_ai, hal: hal_infineon, args: '-DCONFIG_WIFI_AIROC_NATIVE=y'}
+          - {id: bflb-wifi4, tc: riscv64-zephyr-elf, board: bl604e_iot_dvk, hal: hal_bouffalolab, args: ''}
+          - {id: bflb-wifi6-sta, tc: riscv64-zephyr-elf, board: bl618g0, hal: hal_bouffalolab, args: ''}
+          - {id: bflb-wifi6-ap, tc: riscv64-zephyr-elf, board: bl618g0, hal: hal_bouffalolab, args: '-DCONFIG_WIFI_NM_WPA_SUPPLICANT_AP=y'}
+          - {id: nrf7002dk, tc: arm-zephyr-eabi, board: nrf7002dk/nrf5340/cpuapp, hal: 'hal_nordic nrf_wifi', args: '-DCONFIG_WIFI_CREDENTIALS=y -DCONFIG_FLASH=y -DCONFIG_FLASH_MAP=y -DCONFIG_NVS=y -DCONFIG_SETTINGS=y'}
           - {id: whd-supp-cyw55500, tc: arm-zephyr-eabi, board: kit_pse84_eval/pse846gps2dbzc4a/m55, hal: hal_infineon, args: '-DCONFIG_WIFI_NM_WPA_SUPPLICANT=y'}
           - {id: whd-nosupp-cyw55500, tc: arm-zephyr-eabi, board: kit_pse84_eval/pse846gps2dbzc4a/m55, hal: hal_infineon, args: ''}
           - {id: whd-nosupp-cyw4343w, tc: arm-zephyr-eabi, board: cy8cproto_062_4343w, hal: hal_infineon, args: ''}
@@ -66,8 +77,9 @@ jobs:
           git fetch -q --depth 1 up "$ZEPHYR_A"
           git fetch -q --depth 1 up refs/pull/124813/head
           git fetch -q --depth 1 fork "$ZEPHYR_B"
-          git fetch -q --depth 2 fork "$ZEPHYR_C"
-          git diff "$ZEPHYR_C^" "$ZEPHYR_C" > ../zfix.diff
+          git fetch -q --depth 1 fork "$ZEPHYR_C"
+          git fetch -q --depth 2 fork "$ZEPHYR_DEVFIX"
+          git diff "$ZEPHYR_DEVFIX^" "$ZEPHYR_DEVFIX" > ../zfix.diff
           git fetch -q --depth 2 up "$ZEPHYR_129411"
           git diff "$ZEPHYR_129411^" "$ZEPHYR_129411" -- drivers/wifi/bflb > ../z129411-bflb.diff
           git checkout -q "$ZEPHYR_A"
@@ -112,6 +124,10 @@ jobs:
           echo "### ${{ matrix.id }} (\`${{ matrix.board }}\`)" >> "$GITHUB_STEP_SUMMARY"
           echo "| variant | result | flash | ram | driver/hostap warnings | first error |" >> "$GITHUB_STEP_SUMMARY"
           echo "|---|---|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          # The manifest of the candidate must resolve to the HostAP revision under test.
+          git -C zephyr checkout -q -f "$ZEPHYR_C"; west update --narrow hostap
+          test "$(git -C modules/lib/hostap rev-parse HEAD)" = "$HOSTAP_181"
+          echo "manifest of $ZEPHYR_C resolved hostap to $(git -C modules/lib/hostap rev-parse HEAD)" | tee -a sources.txt
           one() { # name zephyr hostap bflb-patch
             git -C zephyr checkout -q -f "$2"; git -C modules/lib/hostap checkout -q -f "$3"
             [ -z "$4" ] || git -C zephyr apply ../z129411-bflb.diff
@@ -132,11 +148,10 @@ jobs:
             rm -rf "b-$1"
           }
           one A        "$ZEPHYR_A" "$HOSTAP_PIN" ""
-          one A+193    "$ZEPHYR_A" "$HOSTAP_193" yes
-          case "${{ matrix.id }}" in whd-*) one A+193+devfix "$ZEPHYR_A" "$HOSTAP_193" fix;; esac
           one B        "$ZEPHYR_B" "$HOSTAP_PIN" ""
           one C        "$ZEPHYR_C" "$HOSTAP_181" ""
           one C+193    "$ZEPHYR_C" int193 yes
+          case "${{ matrix.id }}" in whd-supp-*) one C+193+devfix "$ZEPHYR_C" int193 fix;; esac
           cp sources.txt out/${{ matrix.id }}-sources.txt
 
       - name: Logs
@@ -150,4 +165,5 @@ jobs:
       - name: Candidate must build
         run: |
           grep ' FAIL ' ws/out/results.txt || true
-          ! grep -E ' (C\+193) FAIL ' ws/out/results.txt
+          # A variant may fail only where unmodified main fails as well.
+          grep -q ' A FAIL ' ws/out/results.txt || ! grep -E ' C(\+193)? FAIL ' ws/out/results.txt
