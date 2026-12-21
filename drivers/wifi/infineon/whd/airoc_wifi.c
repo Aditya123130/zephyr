@@ -650,10 +650,9 @@ static void airoc_sta_link_lost(struct airoc_wifi_data *data,
 	} else {
 		/* The reason of a link event is not an IEEE 802.11 reason code. */
 		event.disassoc_info.locally_generated = 1;
-		event.disassoc_info.reason_code =
-			event_header->reason == WLC_E_LINK_BCN_LOSS
-				? WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY
-				: WLAN_REASON_UNSPECIFIED;
+		event.disassoc_info.reason_code = event_header->reason == WLC_E_LINK_BCN_LOSS
+							  ? WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY
+							  : WLAN_REASON_UNSPECIFIED;
 	}
 	data->airoc_wifi_wpa_supp_dev_callbk_fns.disassoc(data->supp_if_ctx, &event);
 }

@@ -18,10 +18,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # A: upstream main, unmodified. B: PR 124813. C: PR 124813 + companion commits + AIROC link-loss fixes.
+  # A: upstream main, unmodified. B: PR 124813. C: PR 124813 + companion commits + AIROC link-loss and bflb disconnect fixes.
   ZEPHYR_A: 0b2eef3fa26e079cbc33f09088ba6bdafaa8abfd
   ZEPHYR_B: fcb2c38d4d39d057b4179dfc05bd46e6fd857506
-  ZEPHYR_C: f54c4b72dba8180975e71785008379ed5abec089
+  ZEPHYR_C: f3adc65c1a2abb3973018f0a8ea14e81cfbb93bf
   # HostAP pinned by Zephyr, PR 181 candidate, PR 193 candidate.
   HOSTAP_PIN: 24ff52376456c47d0747f575d288269936c61d59
   HOSTAP_181: 51da6eaea3aebb730ea7d5f793132de8dccc9ff8
@@ -43,7 +43,7 @@ jobs:
         include:
           - {id: nxp-rw612-nosupp, tc: arm-zephyr-eabi, board: frdm_rw612, hal: hal_nxp, args: ''}
           - {id: nxp-rw612-supp, tc: arm-zephyr-eabi, board: frdm_rw612, hal: hal_nxp, args: '-DCONFIG_WIFI_NM_WPA_SUPPLICANT=y'}
-          - {id: nxp-iw416-supp, tc: arm-zephyr-eabi, board: 'mimxrt1060_evk@C/mimxrt1062/qspi', hal: hal_nxp, args: '-DSHIELD=nxp_m2_wifi_bt -DCONFIG_NXP_IW416=y -DCONFIG_WIFI_NM_WPA_SUPPLICANT=y'}
+          - {id: nxp-iw416-supp, tc: arm-zephyr-eabi, board: 'mimxrt1060_evk@C/mimxrt1062/qspi', hal: hal_nxp, args: '-DSHIELD=nxp_m2_1xk_wifi_bt -DCONFIG_WIFI_NM_WPA_SUPPLICANT=y'}
           - {id: airoc-native-cyw55500, tc: arm-zephyr-eabi, board: kit_pse84_eval/pse846gps2dbzc4a/m55, hal: hal_infineon, args: '-DCONFIG_WIFI_AIROC_NATIVE=y'}
           - {id: airoc-native-cyw43439, tc: arm-zephyr-eabi, board: cy8ckit_062s2_ai, hal: hal_infineon, args: '-DCONFIG_WIFI_AIROC_NATIVE=y'}
           - {id: whd-nosupp-cyw4343w, tc: arm-zephyr-eabi, board: cy8cproto_062_4343w, hal: hal_infineon, args: ''}
@@ -66,6 +66,7 @@ jobs:
 
       - name: Sources
         run: |
+          git config --global gc.auto 0; git config --global maintenance.auto false
           mkdir ws && cd ws && git init -q zephyr && cd zephyr
           git remote add fork "https://github.com/${GITHUB_REPOSITORY}"
           git remote add up https://github.com/zephyrproject-rtos/zephyr
@@ -90,6 +91,20 @@ jobs:
           test "$(git rev-parse 'HEAD^{tree}')" = "$HOSTAP_181_193_TREE"
           git branch int193
           cd ../../.. && west list -f '{name} {sha}' hostap mbedtls tf-psa-crypto ${{ matrix.hal }} | tee sources.txt
+          # The WHD CMake code reads the size of the firmware files even with CONFIG_BUILD_ONLY_NO_BLOBS.
+          # Compile-only stand-ins: 1 KiB of zeros, nothing downloaded and no image to run.
+          if [ -f modules/hal/infineon/zephyr/module.yml ]; then
+            python3 - <<'PY'
+          import os, yaml
+          d = 'modules/hal/infineon/zephyr/'
+          for b in yaml.safe_load(open(d + 'module.yml')).get('blobs', []):
+              p = d + 'blobs/' + b['path']
+              if b['path'].startswith('img/whd/') and not os.path.exists(p):
+                  os.makedirs(os.path.dirname(p), exist_ok=True)
+                  open(p, 'wb').write(bytes(1024))
+          PY
+            echo "placeholder firmware files: $(find modules/hal/infineon/zephyr/blobs/img/whd -type f -size 2 | wc -l)" >> sources.txt
+          fi
 
       - name: SDK
         run: |
