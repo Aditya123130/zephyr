@@ -2174,7 +2174,14 @@ int airoc_wifi_wpa_supp_deauthenticate(void *if_priv, const char *addr, unsigned
 	if (ret != WHD_SUCCESS) {
 		LOG_ERR("Deauth failed, ret: %d\n", ret);
 	}
-	data->is_sta_connected = false;
+
+	/* The interface is shared with the access point, which must stay up when
+	 * there was no station connection to lose.
+	 */
+	if (data->is_sta_connected) {
+		data->is_sta_connected = false;
+		net_if_dormant_on(data->iface);
+	}
 
 	return ret;
 }
