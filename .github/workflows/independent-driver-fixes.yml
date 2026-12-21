@@ -1,0 +1,151 @@
+# Temporary validation workflow. Not intended for upstream.
+name: independent driver fixes board builds
+
+on:
+  push:
+    branches:
+      - 'validation/independent-driver-fixes-20261221'
+
+defaults:
+  run:
+    shell: bash
+
+permissions:
+  contents: read
+
+concurrency:
+  group: indep-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  # A: upstream main. D: only the AIROC or only the bflb commits on A. FIX: device lookup, stand-in for the one in PR 121937.
+  ZEPHYR_A: a23a6a2bda4dc306e4cbbcba2dde87409cde638e
+  ZEPHYR_AIROC: 7950a7d8f87f117f24de950cc24dae438839a370
+  ZEPHYR_BFLB: 65cc92aefcf772e39c2de63401816fbea6adeeab
+  ZEPHYR_FIX: a9ef9a27c2227506c9462f4604c36c2eac307d0e
+  # HostAP pinned by Zephyr, PR 181 candidate, PR 193 candidate.
+  HOSTAP_PIN: 24ff52376456c47d0747f575d288269936c61d59
+  HOSTAP_193: 4db87d29faa2799fec20c31dea46d1bc6b61e19b
+  # PR 129411, source of the bflb change that goes with PR 193.
+  ZEPHYR_129411: d0be2d9a9b03e67e75e26d3694e342ae3df839a2
+
+jobs:
+  build:
+    name: ${{ matrix.id }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {id: whd-supp-cyw55500, tc: arm-zephyr-eabi, board: kit_pse84_eval/pse846gps2dbzc4a/m55, hal: hal_infineon, args: '-DCONFIG_WIFI_NM_WPA_SUPPLICANT=y'}
+          - {id: whd-nosupp-cyw55500, tc: arm-zephyr-eabi, board: kit_pse84_eval/pse846gps2dbzc4a/m55, hal: hal_infineon, args: ''}
+          - {id: whd-nosupp-cyw4343w, tc: arm-zephyr-eabi, board: cy8cproto_062_4343w, hal: hal_infineon, args: ''}
+          - {id: whd-nosupp-spi-picow, tc: arm-zephyr-eabi, board: rpi_pico/rp2040/w, hal: 'hal_infineon hal_rpi_pico', args: ''}
+          - {id: whd-supp-cyw43439, tc: arm-zephyr-eabi, board: cy8cproto_062s2_43439, hal: hal_infineon, args: '-DCONFIG_WIFI_NM_WPA_SUPPLICANT=y'}
+          - {id: bflb-wifi6-sta, tc: riscv64-zephyr-elf, board: bl618g0, hal: hal_bouffalolab, args: ''}
+    steps:
+      - name: Host tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ninja-build device-tree-compiler gperf ccache
+          python3 -m venv ~/venv && . ~/venv/bin/activate
+          echo "$HOME/venv/bin" >> "$GITHUB_PATH"
+          pip -q install west
+          df -h / | tail -1
+
+      - name: Sources
+        run: |
+          git config --global gc.auto 0; git config --global maintenance.auto false
+          mkdir ws && cd ws && git init -q zephyr && cd zephyr
+          git remote add fork "https://github.com/${GITHUB_REPOSITORY}"
+          git remote add up https://github.com/zephyrproject-rtos/zephyr
+          git fetch -q --depth 1 up "$ZEPHYR_A"
+          git fetch -q --depth 1 fork "$ZEPHYR_AIROC" "$ZEPHYR_BFLB"
+          git fetch -q --depth 2 fork "$ZEPHYR_FIX"
+          git diff "$ZEPHYR_FIX^" "$ZEPHYR_FIX" > ../zfix.diff
+          git fetch -q --depth 2 up "$ZEPHYR_129411"
+          git diff "$ZEPHYR_129411^" "$ZEPHYR_129411" -- drivers/wifi/bflb > ../z129411-bflb.diff
+          git checkout -q "$ZEPHYR_A"
+          cd .. && west init -l zephyr
+          west config manifest.group-filter -- +hal
+          west update --narrow -o=--depth=1 cmsis cmsis_6 mbedtls tf-psa-crypto picolibc littlefs hostap ${{ matrix.hal }}
+          pip -q install -r zephyr/scripts/requirements-base.txt
+          cd modules/lib/hostap
+          test "$(git rev-parse HEAD)" = "$HOSTAP_PIN"
+          git remote add up https://github.com/zephyrproject-rtos/hostap
+          git fetch -q --depth 30 up refs/pull/193/head
+          git cat-file -e "$HOSTAP_193"
+          cd ../../.. && west list -f '{name} {sha}' hostap mbedtls tf-psa-crypto ${{ matrix.hal }} | tee sources.txt
+          # The WHD CMake code reads the size of the firmware files even with CONFIG_BUILD_ONLY_NO_BLOBS.
+          # Compile-only stand-ins: 1 KiB of zeros, nothing downloaded and no image to run.
+          if [ -f modules/hal/infineon/zephyr/module.yml ]; then
+            python3 - <<'PY'
+          import os, yaml
+          d = 'modules/hal/infineon/zephyr/'
+          for b in yaml.safe_load(open(d + 'module.yml')).get('blobs', []):
+              p = d + 'blobs/' + b['path']
+              if b['path'].startswith('img/whd/') and not os.path.exists(p):
+                  os.makedirs(os.path.dirname(p), exist_ok=True)
+                  open(p, 'wb').write(bytes(1024))
+          PY
+            echo "placeholder firmware files: $(find modules/hal/infineon/zephyr/blobs/img/whd -type f -size 2 | wc -l)" >> sources.txt
+          fi
+
+      - name: SDK
+        run: |
+          cd ws/zephyr
+          west sdk install --personal-access-token "${{ github.token }}" --version "$(cat SDK_VERSION)" -t ${{ matrix.tc }} -b "$HOME" | tail -3
+          df -h / | tail -1
+
+      - name: Build variants
+        run: |
+          cd ws; mkdir -p out
+          echo "### ${{ matrix.id }} (\`${{ matrix.board }}\`)" >> "$GITHUB_STEP_SUMMARY"
+          echo "| variant | result | flash | ram | driver/hostap warnings | first error |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          one() { # name zephyr hostap bflb-patch
+            git -C zephyr checkout -q -f "$2"; git -C modules/lib/hostap checkout -q -f "$3"
+            [ -z "$4" ] || git -C zephyr apply ../z129411-bflb.diff
+            [ "$4" != fix ] || git -C zephyr apply ../zfix.diff
+            log=out/${{ matrix.id }}-$1.log
+            { echo "zephyr $(git -C zephyr rev-parse HEAD)"; echo "patch ${4:-none}"
+              echo "hostap $(git -C modules/lib/hostap rev-parse HEAD) tree $(git -C modules/lib/hostap rev-parse 'HEAD^{tree}')"; } > "$log"
+            rc=0
+            west build -p always -d "b-$1" -b '${{ matrix.board }}' zephyr/samples/net/wifi/shell -- \
+              -DCONFIG_BUILD_ONLY_NO_BLOBS=y ${{ matrix.args }} >> "$log" 2>&1 || rc=$?
+            cp "b-$1/zephyr/.config" "out/${{ matrix.id }}-$1.config" 2>/dev/null || true
+            if [ $rc = 0 ]; then res=PASS; sha256sum "b-$1/zephyr/zephyr.elf" >> "$log"; else res="FAIL"; fi
+            fl=$(awk '/^ *FLASH:|^ *flash:/{print $2 $3; exit}' "$log"); rm=$(awk '/^ *RAM:|^ *SRAM:/{print $2 $3; exit}' "$log")
+            w=$(grep -E 'warning:' "$log" | grep -cE 'drivers/wifi|hostap|net/l2/wifi|dhcpv4' || true)
+            e=$(grep -m1 -E 'error:|Error|undefined reference|FATAL|will not fit|overflowed' "$log" | tr '|' '/' | cut -c1-220 || true)
+            echo "RESULT ${{ matrix.id }} $1 $res flash=$fl ram=$rm warnings=$w first_error=$e" | tee -a out/results.txt
+            echo "| $1 | $res | $fl | $rm | $w | $e |" >> "$GITHUB_STEP_SUMMARY"
+            rm -rf "b-$1"
+          }
+          case "${{ matrix.id }}" in whd-*) D=$ZEPHYR_AIROC;; *) D=$ZEPHYR_BFLB;; esac
+          one A     "$ZEPHYR_A" "$HOSTAP_PIN" ""
+          one D     "$D" "$HOSTAP_PIN" ""
+          case "${{ matrix.id }}" in *-supp-*|bflb*)
+            one A+193 "$ZEPHYR_A" "$HOSTAP_193" yes
+            one D+193 "$D" "$HOSTAP_193" yes;; esac
+          case "${{ matrix.id }}" in *-supp-*)
+            one A+193+devfix "$ZEPHYR_A" "$HOSTAP_193" fix
+            one D+193+devfix "$D" "$HOSTAP_193" fix;; esac
+          cp sources.txt out/${{ matrix.id }}-sources.txt
+
+      - name: Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.id }}
+          path: ws/out
+          retention-days: 30
+
+      - name: No configuration may regress
+        run: |
+          cat ws/out/results.txt; bad=0
+          for v in "" +193 +193+devfix; do
+            if grep -qF " A$v PASS " ws/out/results.txt && grep -qF " D$v FAIL " ws/out/results.txt; then bad=1; fi
+          done
+          exit $bad
