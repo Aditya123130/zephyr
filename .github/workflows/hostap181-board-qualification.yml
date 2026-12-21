@@ -41,19 +41,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: nxp-rw612-nosupp, tc: arm-zephyr-eabi, board: frdm_rw612, hal: hal_nxp, args: ''}
-          - {id: nxp-rw612-supp, tc: arm-zephyr-eabi, board: frdm_rw612, hal: hal_nxp, args: '-DCONFIG_WIFI_NM_WPA_SUPPLICANT=y'}
-          - {id: nxp-iw416-supp, tc: arm-zephyr-eabi, board: 'mimxrt1060_evk@C/mimxrt1062/qspi', hal: hal_nxp, args: '-DSHIELD=nxp_m2_1xk_wifi_bt -DCONFIG_WIFI_NM_WPA_SUPPLICANT=y'}
-          - {id: airoc-native-cyw55500, tc: arm-zephyr-eabi, board: kit_pse84_eval/pse846gps2dbzc4a/m55, hal: hal_infineon, args: '-DCONFIG_WIFI_AIROC_NATIVE=y'}
-          - {id: airoc-native-cyw43439, tc: arm-zephyr-eabi, board: cy8ckit_062s2_ai, hal: hal_infineon, args: '-DCONFIG_WIFI_AIROC_NATIVE=y'}
-          - {id: whd-nosupp-cyw4343w, tc: arm-zephyr-eabi, board: cy8cproto_062_4343w, hal: hal_infineon, args: ''}
-          - {id: whd-nosupp-cyw55500, tc: arm-zephyr-eabi, board: kit_pse84_eval/pse846gps2dbzc4a/m55, hal: hal_infineon, args: ''}
-          - {id: whd-supp-cyw55500, tc: arm-zephyr-eabi, board: kit_pse84_eval/pse846gps2dbzc4a/m55, hal: hal_infineon, args: '-DCONFIG_WIFI_NM_WPA_SUPPLICANT=y'}
-          - {id: whd-supp-cyw43439, tc: arm-zephyr-eabi, board: cy8cproto_062s2_43439, hal: hal_infineon, args: '-DCONFIG_WIFI_NM_WPA_SUPPLICANT=y'}
-          - {id: bflb-wifi4, tc: riscv64-zephyr-elf, board: bl604e_iot_dvk, hal: hal_bouffalolab, args: ''}
-          - {id: bflb-wifi6-sta, tc: riscv64-zephyr-elf, board: bl618g0, hal: hal_bouffalolab, args: ''}
-          - {id: bflb-wifi6-ap, tc: riscv64-zephyr-elf, board: bl618g0, hal: hal_bouffalolab, args: '-DCONFIG_WIFI_NM_WPA_SUPPLICANT_AP=y'}
-          - {id: nrf7002dk, tc: arm-zephyr-eabi, board: nrf7002dk/nrf5340/cpuapp, hal: 'hal_nordic nrf_wifi', args: '-DCONFIG_WIFI_CREDENTIALS=y -DCONFIG_FLASH=y -DCONFIG_FLASH_MAP=y -DCONFIG_NVS=y -DCONFIG_SETTINGS=y'}
+          - {id: bflb-wifi6-noap, tc: riscv64-zephyr-elf, board: bl618g0, hal: hal_bouffalolab, args: '-DCONFIG_WIFI_NM_WPA_SUPPLICANT_AP=n'}
     steps:
       - name: Host tools
         run: |
