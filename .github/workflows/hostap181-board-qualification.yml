@@ -6,6 +6,10 @@ on:
     branches:
       - 'validation/hostap181-board-qualification-20261221'
 
+defaults:
+  run:
+    shell: bash
+
 permissions:
   contents: read
 
@@ -14,10 +18,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # A: upstream main, unmodified. B: PR 124813. C: PR 124813 + companion commits.
+  # A: upstream main, unmodified. B: PR 124813. C: PR 124813 + companion commits + AIROC link-loss fixes.
   ZEPHYR_A: 0b2eef3fa26e079cbc33f09088ba6bdafaa8abfd
   ZEPHYR_B: fcb2c38d4d39d057b4179dfc05bd46e6fd857506
-  ZEPHYR_C: b9ae4e5883ced0f70187534ff3524a47fcbdbf45
+  ZEPHYR_C: f54c4b72dba8180975e71785008379ed5abec089
   # HostAP pinned by Zephyr, PR 181 candidate, PR 193 candidate.
   HOSTAP_PIN: 24ff52376456c47d0747f575d288269936c61d59
   HOSTAP_181: 51da6eaea3aebb730ea7d5f793132de8dccc9ff8
@@ -90,7 +94,7 @@ jobs:
       - name: SDK
         run: |
           cd ws/zephyr
-          west sdk install --version "$(cat SDK_VERSION)" -t ${{ matrix.tc }} -b "$HOME" | tail -3
+          west sdk install --personal-access-token "${{ github.token }}" --version "$(cat SDK_VERSION)" -t ${{ matrix.tc }} -b "$HOME" | tail -3
           df -h / | tail -1
 
       - name: Build variants
@@ -112,7 +116,7 @@ jobs:
             if [ $rc = 0 ]; then res=PASS; sha256sum "b-$1/zephyr/zephyr.elf" >> "$log"; else res="FAIL"; fi
             fl=$(awk '/^ *FLASH:|^ *flash:/{print $2 $3; exit}' "$log"); rm=$(awk '/^ *RAM:|^ *SRAM:/{print $2 $3; exit}' "$log")
             w=$(grep -E 'warning:' "$log" | grep -cE 'drivers/wifi|hostap|net/l2/wifi|dhcpv4' || true)
-            e=$(grep -m1 -E 'error:|Error|undefined reference|FATAL|will not fit|overflowed' "$log" | tr '|' '/' | cut -c1-220)
+            e=$(grep -m1 -E 'error:|Error|undefined reference|FATAL|will not fit|overflowed' "$log" | tr '|' '/' | cut -c1-220 || true)
             echo "RESULT ${{ matrix.id }} $1 $res flash=$fl ram=$rm warnings=$w first_error=$e" | tee -a out/results.txt
             echo "| $1 | $res | $fl | $rm | $w | $e |" >> "$GITHUB_STEP_SUMMARY"
             rm -rf "b-$1"

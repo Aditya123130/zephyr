@@ -48,6 +48,9 @@ LOG_MODULE_REGISTER(infineon_airoc_wifi, CONFIG_WIFI_LOG_LEVEL);
 #define AIROC_WIFI_WAIT_SEMA_MS    (30 * 1000)
 #define AIROC_WIFI_SCAN_TIMEOUT_MS (12 * 1000)
 
+/* Set in the flags of a WLC_E_LINK event when the link is up */
+#define AIROC_WIFI_EVENT_FLAG_LINK BIT(0)
+
 /* AIROC private functions */
 static whd_result_t airoc_wifi_host_buffer_get(whd_buffer_t *buffer, whd_buffer_dir_t direction,
 					       uint16_t size, uint32_t timeout_ms);
@@ -613,6 +616,48 @@ static void *link_events_handler(whd_interface_t ifp, const whd_event_header_t *
 }
 
 #ifdef CONFIG_WIFI_NM_WPA_SUPPLICANT
+/* The AP ended the association or its signal was lost. Several events can
+ * report the same loss, and a disconnect requested by the supplicant clears
+ * is_sta_connected first, so that each loss is reported once.
+ */
+static void airoc_sta_link_lost(struct airoc_wifi_data *data,
+				const whd_event_header_t *event_header)
+{
+	union wpa_event_data event;
+	struct ieee80211_mgmt mgmt;
+
+	if (!data->is_sta_connected) {
+		return;
+	}
+
+	data->is_sta_connected = false;
+	net_if_dormant_on(data->iface);
+
+	memset(&event, 0, sizeof(event));
+
+	if (event_header->event_type == WLC_E_DEAUTH_IND) {
+		memset(&mgmt, 0, sizeof(mgmt));
+		memcpy(mgmt.bssid, data->bssid, ETH_ALEN);
+		event.deauth_info.addr = data->bssid;
+		event.deauth_info.reason_code = event_header->reason;
+		data->airoc_wifi_wpa_supp_dev_callbk_fns.deauth(data->supp_if_ctx, &event, &mgmt);
+		return;
+	}
+
+	event.disassoc_info.addr = data->bssid;
+	if (event_header->event_type == WLC_E_DISASSOC_IND) {
+		event.disassoc_info.reason_code = event_header->reason;
+	} else {
+		/* The reason of a link event is not an IEEE 802.11 reason code. */
+		event.disassoc_info.locally_generated = 1;
+		event.disassoc_info.reason_code =
+			event_header->reason == WLC_E_LINK_BCN_LOSS
+				? WLAN_REASON_DISASSOC_DUE_TO_INACTIVITY
+				: WLAN_REASON_UNSPECIFIED;
+	}
+	data->airoc_wifi_wpa_supp_dev_callbk_fns.disassoc(data->supp_if_ctx, &event);
+}
+
 static void airoc_event_handler(whd_event_data_t *event_data)
 {
 	const struct device *dev = net_if_get_device(airoc_wifi_iface);
@@ -630,17 +675,12 @@ static void airoc_event_handler(whd_event_data_t *event_data)
 		LOG_DBG("WLC_E_JOIN");
 		break;
 	case WLC_E_LINK:
-		if (event_header->status == WLC_E_STATUS_SUCCESS &&
-		    event_header->reason != WLC_E_LINK_DISASSOC) {
-			wifi_mgmt_raise_connect_result_event(data->iface, 0);
+		if ((event_header->flags & AIROC_WIFI_EVENT_FLAG_LINK) != 0) {
+			/* The supplicant reports the result once the port is authorized. */
 			LOG_DBG("LINK UP");
-		} else if (event_header->reason == WLC_E_LINK_DISASSOC) {
-			if (data->is_sta_connected) {
-				data->is_sta_connected = false;
-			}
-			LOG_DBG("LINK DOWN");
 		} else {
-			LOG_DBG("Unhandled WLC_E_LINK status");
+			LOG_DBG("LINK DOWN, reason: %u", event_header->reason);
+			airoc_sta_link_lost(data, event_header);
 		}
 		break;
 	case WLC_E_ASSOC:
@@ -701,9 +741,7 @@ static void airoc_event_handler(whd_event_data_t *event_data)
 		break;
 	case WLC_E_DEAUTH_IND:
 	case WLC_E_DISASSOC_IND:
-		if (data->is_sta_connected) {
-			data->is_sta_connected = false;
-		}
+		airoc_sta_link_lost(data, event_header);
 		break;
 #ifdef CONFIG_WIFI_NM_WPA_SUPPLICANT
 	case WLC_E_EXT_AUTH_REQ:
@@ -781,6 +819,29 @@ static void airoc_ap_event_handler(whd_event_data_t *event_data)
 #endif
 #endif
 
+#ifndef CONFIG_WIFI_NM_WPA_SUPPLICANT
+/* The AP ended the association or its signal was lost. Several events can
+ * report the same loss, and airoc_mgmt_disconnect() clears is_sta_connected
+ * first, so that each loss is reported once.
+ */
+static void airoc_sta_link_lost(const whd_event_header_t *event_header)
+{
+	const struct device *dev = net_if_get_device(airoc_wifi_iface);
+	struct airoc_wifi_data *data = dev->data;
+
+	if (!data->is_sta_connected) {
+		return;
+	}
+
+	data->is_sta_connected = false;
+	net_if_dormant_on(data->iface);
+	wifi_mgmt_raise_disconnect_result_event(data->iface,
+						event_header->event_type == WLC_E_LINK
+							? WIFI_REASON_DISCONN_UNSPECIFIED
+							: WIFI_REASON_DISCONN_AP_LEAVING);
+}
+#endif
+
 static void airoc_event_task(void)
 {
 	struct airoc_wifi_event_t airoc_event;
@@ -808,12 +869,21 @@ static void airoc_event_task(void)
 #endif
 		switch ((whd_event_num_t)event_header.event_type) {
 		case WLC_E_LINK:
+#ifndef CONFIG_WIFI_NM_WPA_SUPPLICANT
+			if (!airoc_event.is_ap_event &&
+			    (event_header.flags & AIROC_WIFI_EVENT_FLAG_LINK) == 0) {
+				airoc_sta_link_lost(&event_header);
+			}
+#endif
 			break;
 
 		case WLC_E_DEAUTH_IND:
 		case WLC_E_DISASSOC_IND:
 			/* AP client disconnects shouldn't make the shared iface dormant. */
 			if (!airoc_event.is_ap_event) {
+#ifndef CONFIG_WIFI_NM_WPA_SUPPLICANT
+				airoc_sta_link_lost(&event_header);
+#endif
 				net_if_dormant_on(airoc_wifi_iface);
 			}
 			break;
@@ -1011,16 +1081,21 @@ error:
 static int airoc_mgmt_disconnect(const struct device *dev, struct net_if *iface)
 {
 	int ret = 0;
+	bool was_connected;
 	struct airoc_wifi_data *data = (struct airoc_wifi_data *)dev->data;
 
 	if (k_sem_take(&data->sema_common, K_MSEC(AIROC_WIFI_WAIT_SEMA_MS)) != 0) {
 		return -EAGAIN;
 	}
 
+	/* The events that follow are not a lost link. */
+	was_connected = data->is_sta_connected;
+	data->is_sta_connected = false;
+
 	if (whd_wifi_leave(airoc_sta_if) != WHD_SUCCESS) {
+		data->is_sta_connected = was_connected;
 		ret = -EAGAIN;
 	} else {
-		data->is_sta_connected = false;
 		net_if_dormant_on(iface);
 	}
 
@@ -2016,12 +2091,14 @@ static int whd_connect(struct airoc_wifi_data *data, struct wpa_driver_associate
 			LOG_ERR("Already connected to the same AP");
 		} else {
 			LOG_ERR("Already connected to some AP");
+			/* The event that follows is not a lost link. */
+			data->is_sta_connected = false;
 			ret = whd_wifi_set_ioctl_buffer(airoc_sta_if, WLC_DISASSOC, NULL, 0);
 			if (ret != WHD_SUCCESS) {
 				LOG_ERR("\nDisassoc fail ret = %d", ret);
+				data->is_sta_connected = true;
 				return ret;
 			}
-			data->is_sta_connected = WHD_FALSE;
 		}
 	}
 
@@ -2171,6 +2248,9 @@ int airoc_wifi_wpa_supp_deauthenticate(void *if_priv, const char *addr, unsigned
 	os_memcpy(scb_val.ea.octet, addr, ETH_ALEN);
 	scb_val.val = htod32(reason_code);
 
+	/* The supplicant already knows, so the link event is not reported to it. */
+	data->is_sta_connected = false;
+
 	ret = whd_wifi_set_ioctl_buffer(airoc_sta_if, WLC_DISASSOC, (void *)&scb_val,
 					sizeof(scb_val_t));
 	if (ret != WHD_SUCCESS) {
@@ -2182,7 +2262,6 @@ int airoc_wifi_wpa_supp_deauthenticate(void *if_priv, const char *addr, unsigned
 	if (ret != WHD_SUCCESS) {
 		LOG_ERR("Deauth failed, ret: %d\n", ret);
 	}
-	data->is_sta_connected = false;
 
 	/* No DEAUTH_IND or DISASSOC_IND follows a local disconnect. */
 	if (!data->is_ap_up) {
