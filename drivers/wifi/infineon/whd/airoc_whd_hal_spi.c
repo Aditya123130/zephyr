@@ -24,6 +24,9 @@ struct whd_bus_priv {
 	whd_spi_t spi_obj;
 };
 
+/* With the supplicant the device has no devicetree name, so keep the pointer. */
+static const struct device *airoc_wifi_dev;
+
 static whd_init_config_t init_config_default = {.thread_stack_size = CY_WIFI_THREAD_STACK_SIZE,
 						.thread_stack_start = NULL,
 						.thread_priority =
@@ -60,6 +63,8 @@ int airoc_wifi_init_primary(const struct device *dev, whd_interface_t *interface
 
 	/* Pull bus select line low before enabling WiFi chip */
 	gpio_pin_configure_dt(&config->bus_select_gpio, GPIO_OUTPUT_INACTIVE);
+
+	airoc_wifi_dev = dev;
 
 	if (airoc_wifi_power_on(dev)) {
 		LOG_ERR("airoc_wifi_power_on returns fail");
@@ -194,8 +199,7 @@ whd_result_t whd_bus_spi_irq_register(whd_driver_t whd_driver)
 {
 #if DT_INST_NODE_HAS_PROP(0, wifi_host_wake_gpios)
 	int ret;
-	const struct device *dev = DEVICE_DT_GET(DT_DRV_INST(0));
-	struct airoc_wifi_data *data = dev->data;
+	struct airoc_wifi_data *data = airoc_wifi_dev->data;
 
 	/* Get OOB pin info */
 	const whd_oob_config_t *oob_config = &whd_driver->bus_priv->spi_config.oob_config;
@@ -240,9 +244,8 @@ whd_result_t whd_bus_spi_irq_enable(whd_driver_t whd_driver, whd_bool_t enable)
 	struct gpio_dt_spec *gpio = (struct gpio_dt_spec *)oob_config->host_oob_pin;
 
 #if defined(SPI_DATA_IRQ_SHARED)
-	const struct device *dev = DEVICE_DT_INST_GET(0);
-	const struct airoc_wifi_config *config = dev->config;
-	struct airoc_wifi_data *data = dev->data;
+	const struct airoc_wifi_config *config = airoc_wifi_dev->config;
+	struct airoc_wifi_data *data = airoc_wifi_dev->data;
 
 	if (enable) {
 		ret = pinctrl_apply_state(config->pcfg, PINCTRL_STATE_HOST_WAKE);

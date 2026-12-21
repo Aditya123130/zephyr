@@ -21,7 +21,7 @@ env:
   # A: upstream main, unmodified. B: PR 124813. C: PR 124813 + companion commits + AIROC link-loss and bflb disconnect fixes.
   ZEPHYR_A: 0b2eef3fa26e079cbc33f09088ba6bdafaa8abfd
   ZEPHYR_B: fcb2c38d4d39d057b4179dfc05bd46e6fd857506
-  ZEPHYR_C: f3adc65c1a2abb3973018f0a8ea14e81cfbb93bf
+  ZEPHYR_C: a9ef9a27c2227506c9462f4604c36c2eac307d0e
   # HostAP pinned by Zephyr, PR 181 candidate, PR 193 candidate.
   HOSTAP_PIN: 24ff52376456c47d0747f575d288269936c61d59
   HOSTAP_181: 51da6eaea3aebb730ea7d5f793132de8dccc9ff8
@@ -41,7 +41,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {id: bflb-wifi6-noap, tc: riscv64-zephyr-elf, board: bl618g0, hal: hal_bouffalolab, args: '-DCONFIG_WIFI_NM_WPA_SUPPLICANT_AP=n'}
+          - {id: whd-supp-cyw55500, tc: arm-zephyr-eabi, board: kit_pse84_eval/pse846gps2dbzc4a/m55, hal: hal_infineon, args: '-DCONFIG_WIFI_NM_WPA_SUPPLICANT=y'}
+          - {id: whd-nosupp-cyw55500, tc: arm-zephyr-eabi, board: kit_pse84_eval/pse846gps2dbzc4a/m55, hal: hal_infineon, args: ''}
+          - {id: whd-nosupp-cyw4343w, tc: arm-zephyr-eabi, board: cy8cproto_062_4343w, hal: hal_infineon, args: ''}
+          - {id: whd-nosupp-spi-picow, tc: arm-zephyr-eabi, board: rpi_pico/rp2040/w, hal: 'hal_infineon hal_rpi_pico', args: ''}
+          - {id: nxp-iw416-supp-reloc, tc: arm-zephyr-eabi, board: 'mimxrt1060_evk@C/mimxrt1062/qspi', hal: hal_nxp, args: '-DSHIELD=nxp_m2_1xk_wifi_bt -DCONFIG_WIFI_NM_WPA_SUPPLICANT=y -DCONFIG_NXP_WIFI_TC_RELOCATE=y'}
+          - {id: nxp-iw416-supp-noreloc, tc: arm-zephyr-eabi, board: 'mimxrt1060_evk@C/mimxrt1062/qspi', hal: hal_nxp, args: '-DSHIELD=nxp_m2_1xk_wifi_bt -DCONFIG_WIFI_NM_WPA_SUPPLICANT=y -DCONFIG_CODE_DATA_RELOCATION_SRAM=n'}
     steps:
       - name: Host tools
         run: |
@@ -61,7 +66,8 @@ jobs:
           git fetch -q --depth 1 up "$ZEPHYR_A"
           git fetch -q --depth 1 up refs/pull/124813/head
           git fetch -q --depth 1 fork "$ZEPHYR_B"
-          git fetch -q --depth 1 fork "$ZEPHYR_C"
+          git fetch -q --depth 2 fork "$ZEPHYR_C"
+          git diff "$ZEPHYR_C^" "$ZEPHYR_C" > ../zfix.diff
           git fetch -q --depth 2 up "$ZEPHYR_129411"
           git diff "$ZEPHYR_129411^" "$ZEPHYR_129411" -- drivers/wifi/bflb > ../z129411-bflb.diff
           git checkout -q "$ZEPHYR_A"
@@ -109,6 +115,7 @@ jobs:
           one() { # name zephyr hostap bflb-patch
             git -C zephyr checkout -q -f "$2"; git -C modules/lib/hostap checkout -q -f "$3"
             [ -z "$4" ] || git -C zephyr apply ../z129411-bflb.diff
+            [ "$4" != fix ] || git -C zephyr apply ../zfix.diff
             log=out/${{ matrix.id }}-$1.log
             { echo "zephyr $(git -C zephyr rev-parse HEAD)"; echo "patch ${4:-none}"
               echo "hostap $(git -C modules/lib/hostap rev-parse HEAD) tree $(git -C modules/lib/hostap rev-parse 'HEAD^{tree}')"; } > "$log"
@@ -126,6 +133,7 @@ jobs:
           }
           one A        "$ZEPHYR_A" "$HOSTAP_PIN" ""
           one A+193    "$ZEPHYR_A" "$HOSTAP_193" yes
+          case "${{ matrix.id }}" in whd-*) one A+193+devfix "$ZEPHYR_A" "$HOSTAP_193" fix;; esac
           one B        "$ZEPHYR_B" "$HOSTAP_PIN" ""
           one C        "$ZEPHYR_C" "$HOSTAP_181" ""
           one C+193    "$ZEPHYR_C" int193 yes
