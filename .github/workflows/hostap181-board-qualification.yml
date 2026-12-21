@@ -1,0 +1,138 @@
+# Temporary validation workflow. Not intended for upstream.
+name: hostap181 board qualification
+
+on:
+  push:
+    branches:
+      - 'validation/hostap181-board-qualification-20261221'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: hostap181-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  # A: upstream main, unmodified. B: PR 124813. C: PR 124813 + companion commits.
+  ZEPHYR_A: 0b2eef3fa26e079cbc33f09088ba6bdafaa8abfd
+  ZEPHYR_B: fcb2c38d4d39d057b4179dfc05bd46e6fd857506
+  ZEPHYR_C: b9ae4e5883ced0f70187534ff3524a47fcbdbf45
+  # HostAP pinned by Zephyr, PR 181 candidate, PR 193 candidate.
+  HOSTAP_PIN: 24ff52376456c47d0747f575d288269936c61d59
+  HOSTAP_181: 51da6eaea3aebb730ea7d5f793132de8dccc9ff8
+  HOSTAP_193: 4db87d29faa2799fec20c31dea46d1bc6b61e19b
+  HOSTAP_193_BASE: 84a4c843792ffa0ee0b1091d43a587cd943abab9
+  # Tree of PR 193 cherry-picked onto PR 181; checked below.
+  HOSTAP_181_193_TREE: 35a1beba607ff5bbb3393cf7a1d455d8d7c3896b
+  # PR 129411, source of the bflb change that goes with PR 193.
+  ZEPHYR_129411: d0be2d9a9b03e67e75e26d3694e342ae3df839a2
+
+jobs:
+  build:
+    name: ${{ matrix.id }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {id: nxp-rw612-nosupp, tc: arm-zephyr-eabi, board: frdm_rw612, hal: hal_nxp, args: ''}
+          - {id: nxp-rw612-supp, tc: arm-zephyr-eabi, board: frdm_rw612, hal: hal_nxp, args: '-DCONFIG_WIFI_NM_WPA_SUPPLICANT=y'}
+          - {id: nxp-iw416-supp, tc: arm-zephyr-eabi, board: 'mimxrt1060_evk@C/mimxrt1062/qspi', hal: hal_nxp, args: '-DSHIELD=nxp_m2_wifi_bt -DCONFIG_NXP_IW416=y -DCONFIG_WIFI_NM_WPA_SUPPLICANT=y'}
+          - {id: airoc-native-cyw55500, tc: arm-zephyr-eabi, board: kit_pse84_eval/pse846gps2dbzc4a/m55, hal: hal_infineon, args: '-DCONFIG_WIFI_AIROC_NATIVE=y'}
+          - {id: airoc-native-cyw43439, tc: arm-zephyr-eabi, board: cy8ckit_062s2_ai, hal: hal_infineon, args: '-DCONFIG_WIFI_AIROC_NATIVE=y'}
+          - {id: whd-nosupp-cyw4343w, tc: arm-zephyr-eabi, board: cy8cproto_062_4343w, hal: hal_infineon, args: ''}
+          - {id: whd-nosupp-cyw55500, tc: arm-zephyr-eabi, board: kit_pse84_eval/pse846gps2dbzc4a/m55, hal: hal_infineon, args: ''}
+          - {id: whd-supp-cyw55500, tc: arm-zephyr-eabi, board: kit_pse84_eval/pse846gps2dbzc4a/m55, hal: hal_infineon, args: '-DCONFIG_WIFI_NM_WPA_SUPPLICANT=y'}
+          - {id: whd-supp-cyw43439, tc: arm-zephyr-eabi, board: cy8cproto_062s2_43439, hal: hal_infineon, args: '-DCONFIG_WIFI_NM_WPA_SUPPLICANT=y'}
+          - {id: bflb-wifi4, tc: riscv64-zephyr-elf, board: bl604e_iot_dvk, hal: hal_bouffalolab, args: ''}
+          - {id: bflb-wifi6-sta, tc: riscv64-zephyr-elf, board: bl618g0, hal: hal_bouffalolab, args: ''}
+          - {id: bflb-wifi6-ap, tc: riscv64-zephyr-elf, board: bl618g0, hal: hal_bouffalolab, args: '-DCONFIG_WIFI_NM_WPA_SUPPLICANT_AP=y'}
+          - {id: nrf7002dk, tc: arm-zephyr-eabi, board: nrf7002dk/nrf5340/cpuapp, hal: 'hal_nordic nrf_wifi', args: '-DCONFIG_WIFI_CREDENTIALS=y -DCONFIG_FLASH=y -DCONFIG_FLASH_MAP=y -DCONFIG_NVS=y -DCONFIG_SETTINGS=y'}
+    steps:
+      - name: Host tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ninja-build device-tree-compiler gperf ccache
+          python3 -m venv ~/venv && . ~/venv/bin/activate
+          echo "$HOME/venv/bin" >> "$GITHUB_PATH"
+          pip -q install west
+          df -h / | tail -1
+
+      - name: Sources
+        run: |
+          mkdir ws && cd ws && git init -q zephyr && cd zephyr
+          git remote add fork "https://github.com/${GITHUB_REPOSITORY}"
+          git remote add up https://github.com/zephyrproject-rtos/zephyr
+          git fetch -q --depth 1 up "$ZEPHYR_A"
+          git fetch -q --depth 1 up refs/pull/124813/head
+          git fetch -q --depth 1 fork "$ZEPHYR_B"
+          git fetch -q --depth 1 fork "$ZEPHYR_C"
+          git fetch -q --depth 2 up "$ZEPHYR_129411"
+          git diff "$ZEPHYR_129411^" "$ZEPHYR_129411" -- drivers/wifi/bflb > ../z129411-bflb.diff
+          git checkout -q "$ZEPHYR_A"
+          cd .. && west init -l zephyr
+          west config manifest.group-filter -- +hal
+          west update --narrow -o=--depth=1 cmsis cmsis_6 mbedtls tf-psa-crypto picolibc littlefs hostap ${{ matrix.hal }}
+          pip -q install -r zephyr/scripts/requirements-base.txt
+          cd modules/lib/hostap
+          test "$(git rev-parse HEAD)" = "$HOSTAP_PIN"
+          git remote add up https://github.com/zephyrproject-rtos/hostap
+          git fetch -q --depth 30 up refs/pull/181/head refs/pull/193/head
+          git checkout -q "$HOSTAP_181"
+          git -c user.name=validation -c user.email=validation@example.invalid \
+            cherry-pick "$HOSTAP_193_BASE..$HOSTAP_193"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$HOSTAP_181_193_TREE"
+          git branch int193
+          cd ../../.. && west list -f '{name} {sha}' hostap mbedtls tf-psa-crypto ${{ matrix.hal }} | tee sources.txt
+
+      - name: SDK
+        run: |
+          cd ws/zephyr
+          west sdk install --version "$(cat SDK_VERSION)" -t ${{ matrix.tc }} -b "$HOME" | tail -3
+          df -h / | tail -1
+
+      - name: Build variants
+        run: |
+          cd ws; mkdir -p out
+          echo "### ${{ matrix.id }} (\`${{ matrix.board }}\`)" >> "$GITHUB_STEP_SUMMARY"
+          echo "| variant | result | flash | ram | driver/hostap warnings | first error |" >> "$GITHUB_STEP_SUMMARY"
+          echo "|---|---|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
+          one() { # name zephyr hostap bflb-patch
+            git -C zephyr checkout -q -f "$2"; git -C modules/lib/hostap checkout -q -f "$3"
+            [ -z "$4" ] || git -C zephyr apply ../z129411-bflb.diff
+            log=out/${{ matrix.id }}-$1.log
+            { echo "zephyr $(git -C zephyr rev-parse HEAD)"; echo "patch ${4:-none}"
+              echo "hostap $(git -C modules/lib/hostap rev-parse HEAD) tree $(git -C modules/lib/hostap rev-parse 'HEAD^{tree}')"; } > "$log"
+            rc=0
+            west build -p always -d "b-$1" -b '${{ matrix.board }}' zephyr/samples/net/wifi/shell -- \
+              -DCONFIG_BUILD_ONLY_NO_BLOBS=y ${{ matrix.args }} >> "$log" 2>&1 || rc=$?
+            cp "b-$1/zephyr/.config" "out/${{ matrix.id }}-$1.config" 2>/dev/null || true
+            if [ $rc = 0 ]; then res=PASS; sha256sum "b-$1/zephyr/zephyr.elf" >> "$log"; else res="FAIL"; fi
+            fl=$(awk '/^ *FLASH:|^ *flash:/{print $2 $3; exit}' "$log"); rm=$(awk '/^ *RAM:|^ *SRAM:/{print $2 $3; exit}' "$log")
+            w=$(grep -E 'warning:' "$log" | grep -cE 'drivers/wifi|hostap|net/l2/wifi|dhcpv4' || true)
+            e=$(grep -m1 -E 'error:|Error|undefined reference|FATAL|will not fit|overflowed' "$log" | tr '|' '/' | cut -c1-220)
+            echo "RESULT ${{ matrix.id }} $1 $res flash=$fl ram=$rm warnings=$w first_error=$e" | tee -a out/results.txt
+            echo "| $1 | $res | $fl | $rm | $w | $e |" >> "$GITHUB_STEP_SUMMARY"
+            rm -rf "b-$1"
+          }
+          one A        "$ZEPHYR_A" "$HOSTAP_PIN" ""
+          one A+193    "$ZEPHYR_A" "$HOSTAP_193" yes
+          one B        "$ZEPHYR_B" "$HOSTAP_PIN" ""
+          one C        "$ZEPHYR_C" "$HOSTAP_181" ""
+          one C+193    "$ZEPHYR_C" int193 yes
+          cp sources.txt out/${{ matrix.id }}-sources.txt
+
+      - name: Logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.id }}
+          path: ws/out
+          retention-days: 30
+
+      - name: Candidate must build
+        run: |
+          grep ' FAIL ' ws/out/results.txt || true
+          ! grep -E ' (C\+193) FAIL ' ws/out/results.txt
