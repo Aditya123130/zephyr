@@ -819,6 +819,29 @@ static void airoc_ap_event_handler(whd_event_data_t *event_data)
 #endif
 #endif
 
+#ifndef CONFIG_WIFI_NM_WPA_SUPPLICANT
+/* The AP ended the association or its signal was lost. Several events can
+ * report the same loss, and airoc_mgmt_disconnect() clears is_sta_connected
+ * first, so that each loss is reported once.
+ */
+static void airoc_sta_link_lost(const whd_event_header_t *event_header)
+{
+	const struct device *dev = net_if_get_device(airoc_wifi_iface);
+	struct airoc_wifi_data *data = dev->data;
+
+	if (!data->is_sta_connected) {
+		return;
+	}
+
+	data->is_sta_connected = false;
+	net_if_dormant_on(data->iface);
+	wifi_mgmt_raise_disconnect_result_event(data->iface,
+						event_header->event_type == WLC_E_LINK
+							? WIFI_REASON_DISCONN_UNSPECIFIED
+							: WIFI_REASON_DISCONN_AP_LEAVING);
+}
+#endif
+
 static void airoc_event_task(void)
 {
 	struct airoc_wifi_event_t airoc_event;
@@ -846,12 +869,21 @@ static void airoc_event_task(void)
 #endif
 		switch ((whd_event_num_t)event_header.event_type) {
 		case WLC_E_LINK:
+#ifndef CONFIG_WIFI_NM_WPA_SUPPLICANT
+			if (!airoc_event.is_ap_event &&
+			    (event_header.flags & AIROC_WIFI_EVENT_FLAG_LINK) == 0) {
+				airoc_sta_link_lost(&event_header);
+			}
+#endif
 			break;
 
 		case WLC_E_DEAUTH_IND:
 		case WLC_E_DISASSOC_IND:
 			/* AP client disconnects shouldn't make the shared iface dormant. */
 			if (!airoc_event.is_ap_event) {
+#ifndef CONFIG_WIFI_NM_WPA_SUPPLICANT
+				airoc_sta_link_lost(&event_header);
+#endif
 				net_if_dormant_on(airoc_wifi_iface);
 			}
 			break;
@@ -1049,16 +1081,21 @@ error:
 static int airoc_mgmt_disconnect(const struct device *dev, struct net_if *iface)
 {
 	int ret = 0;
+	bool was_connected;
 	struct airoc_wifi_data *data = (struct airoc_wifi_data *)dev->data;
 
 	if (k_sem_take(&data->sema_common, K_MSEC(AIROC_WIFI_WAIT_SEMA_MS)) != 0) {
 		return -EAGAIN;
 	}
 
+	/* The events that follow are not a lost link. */
+	was_connected = data->is_sta_connected;
+	data->is_sta_connected = false;
+
 	if (whd_wifi_leave(airoc_sta_if) != WHD_SUCCESS) {
+		data->is_sta_connected = was_connected;
 		ret = -EAGAIN;
 	} else {
-		data->is_sta_connected = false;
 		net_if_dormant_on(iface);
 	}
 
