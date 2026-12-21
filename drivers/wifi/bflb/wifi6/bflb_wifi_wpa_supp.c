@@ -535,6 +535,7 @@ static void bridge_sta_disconnected_cb(uint8_t reason_code)
 {
 	struct bflb_supp_ctx *ctx = &g_supp_ctx;
 	union wpa_event_data event;
+	struct ieee80211_mgmt mgmt;
 
 	LOG_DBG("disconnect: reason=%u", reason_code);
 
@@ -547,9 +548,18 @@ static void bridge_sta_disconnected_cb(uint8_t reason_code)
 		return;
 	}
 
+	/* The blob passes no frame, but hostap reads mgmt->bssid and copies
+	 * deauth_info.addr: build a minimal deauth frame from the AP.
+	 */
+	memset(&mgmt, 0, sizeof(mgmt));
+	memcpy(mgmt.sa, ctx->assoc_bssid, ETH_ALEN);
+	memcpy(mgmt.bssid, ctx->assoc_bssid, ETH_ALEN);
+	mgmt.u.deauth.reason_code = sys_cpu_to_le16(reason_code);
+
 	memset(&event, 0, sizeof(event));
+	event.deauth_info.addr = ctx->assoc_bssid;
 	event.deauth_info.reason_code = reason_code;
-	ctx->supp_cb.deauth(ctx->supp_drv_if_ctx, &event, NULL);
+	ctx->supp_cb.deauth(ctx->supp_drv_if_ctx, &event, &mgmt);
 }
 
 /* Return 1 = "handled" so the blob's internal supplicant doesn't also process it */
