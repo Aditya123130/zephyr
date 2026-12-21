@@ -74,12 +74,20 @@ static atomic_t discovers;
 static atomic_t requests;
 static atomic_t sent_while_dormant;
 static atomic_t port_calls;
+static atomic_t port_offs;
+static atomic_t conn_results;
 static atomic_t if_downs;
 static atomic_t if_ups;
 static uint8_t lease_time = 200;
 static atomic_t fail_port;
 static atomic_t delay_port;
 static atomic_t mark_ft;
+static atomic_t port_dormant;
+static atomic_t reject_assoc;
+static atomic_t ignore_assoc;
+static atomic_t fail_assoc;
+static atomic_t assoc_calls;
+static atomic_t server_off;
 static int conn_status;
 
 static K_SEM_DEFINE(conn_sem, 0, 1);
@@ -87,6 +95,7 @@ static K_SEM_DEFINE(disc_sem, 0, 1);
 static K_SEM_DEFINE(ap_sem, 0, 2);
 static K_SEM_DEFINE(bound_sem, 0, 1);
 static K_SEM_DEFINE(port_sem, 0, 1);
+static K_SEM_DEFINE(assoc_sem, 0, 1);
 static struct net_mgmt_event_callback ip_cb, if_cb, wifi_cb;
 
 int __real_hwsim_medium_xmit(uint8_t src_idx, const uint8_t *frame, uint16_t len, bool is_mgmt);
@@ -218,10 +227,11 @@ int __wrap_hwsim_medium_xmit(uint8_t src_idx, const uint8_t *frame, uint16_t len
 	}
 	if (type == DHCP_DISCOVER) {
 		atomic_inc(&discovers);
-		dhcp_reply(frame, DHCP_OFFER);
 	} else if (type == DHCP_REQUEST) {
 		atomic_inc(&requests);
-		dhcp_reply(frame, DHCP_ACK);
+	}
+	if (atomic_get(&server_off) == 0) {
+		dhcp_reply(frame, type == DHCP_DISCOVER ? DHCP_OFFER : DHCP_ACK);
 	}
 	return ret;
 }
@@ -249,6 +259,47 @@ static int ops_authenticate(void *priv, struct wpa_driver_auth_params *params, s
 	return __real_hwsim_wpa_supp_ops.authenticate(priv, params, bss);
 }
 
+static int ops_get_capa(void *priv, struct wpa_driver_capa *capa)
+{
+	int ret = __real_hwsim_wpa_supp_ops.get_capa(priv, capa);
+
+	if (IS_ENABLED(CONFIG_TEST_NON_SME) && sta_ctx != NULL && priv == sta_ctx->dev_priv) {
+		capa->flags &= ~WPA_DRIVER_FLAGS_SME;
+	}
+	return ret;
+}
+
+static int ops_associate(void *priv, struct wpa_driver_associate_params *params)
+{
+	if (sta_ctx == NULL || priv != sta_ctx->dev_priv) {
+		return __real_hwsim_wpa_supp_ops.associate(priv, params);
+	}
+
+	atomic_inc(&assoc_calls);
+	k_sem_give(&assoc_sem);
+	if (atomic_cas(&fail_assoc, 1, 0)) {
+		return -EIO;
+	}
+	if (atomic_get(&ignore_assoc) != 0) {
+		return 0;
+	}
+	if (atomic_cas(&reject_assoc, 1, 0)) {
+		union wpa_event_data event = {0};
+
+		event.assoc_reject.bssid = params->bssid;
+		event.assoc_reject.status_code = WLAN_STATUS_UNSPECIFIED_FAILURE;
+		if (IS_ENABLED(CONFIG_TEST_NON_SME)) {
+			/* The supplicant does not deauthenticate here, so the
+			 * driver itself has to report that the link is gone.
+			 */
+			net_if_dormant_on(sta);
+		}
+		sta_fns.assoc_resp(sta_ctx, &event, WLAN_STATUS_UNSPECIFIED_FAILURE);
+		return 0;
+	}
+	return __real_hwsim_wpa_supp_ops.associate(priv, params);
+}
+
 static void port_work_handler(struct k_work *work)
 {
 	ARG_UNUSED(work);
@@ -260,6 +311,13 @@ static K_WORK_DELAYABLE_DEFINE(port_work, port_work_handler);
 
 static int ops_set_supp_port(void *priv, int authorized, char *bssid)
 {
+	if (sta_ctx != NULL && priv == sta_ctx->dev_priv && authorized == 0) {
+		atomic_inc(&port_offs);
+		if (atomic_get(&port_dormant) != 0) {
+			/* Like nRF70, which is up only while authorized. */
+			net_if_dormant_on(sta);
+		}
+	}
 	if (sta_ctx != NULL && priv == sta_ctx->dev_priv && authorized != 0) {
 		atomic_inc(&port_calls);
 		k_sem_give(&port_sem);
@@ -280,6 +338,8 @@ static int wrap_ops(void)
 	__wrap_hwsim_wpa_supp_ops = __real_hwsim_wpa_supp_ops;
 	__wrap_hwsim_wpa_supp_ops.init = ops_init;
 	__wrap_hwsim_wpa_supp_ops.authenticate = ops_authenticate;
+	__wrap_hwsim_wpa_supp_ops.get_capa = ops_get_capa;
+	__wrap_hwsim_wpa_supp_ops.associate = ops_associate;
 	__wrap_hwsim_wpa_supp_ops.set_supp_port = ops_set_supp_port;
 	return 0;
 }
@@ -323,6 +383,7 @@ static void wifi_handler(struct net_mgmt_event_callback *cb, uint64_t event, str
 		k_sem_give(&ap_sem);
 	} else if (iface == sta && event == NET_EVENT_WIFI_CONNECT_RESULT) {
 		conn_status = status->status;
+		atomic_inc(&conn_results);
 		k_sem_give(&conn_sem);
 	} else if (iface == sta && event == NET_EVENT_WIFI_DISCONNECT_RESULT) {
 		k_sem_give(&disc_sem);
@@ -408,6 +469,9 @@ static void clear_counts(void)
 	atomic_clear(&requests);
 	atomic_clear(&sent_while_dormant);
 	atomic_clear(&port_calls);
+	atomic_clear(&port_offs);
+	atomic_clear(&conn_results);
+	atomic_clear(&assoc_calls);
 	atomic_clear(&if_downs);
 	atomic_clear(&if_ups);
 }
@@ -415,9 +479,13 @@ static void clear_counts(void)
 static void check_counts(const char *what, long starts, long discover, long request)
 {
 	k_msleep(SETTLE_MS);
-	TC_PRINT("%s: starts %ld discovers %ld requests %ld port %ld\n", what,
-		 (long)atomic_get(&dhcp_starts), (long)atomic_get(&discovers),
-		 (long)atomic_get(&requests), (long)atomic_get(&port_calls));
+	TC_PRINT("%s: starts %ld discovers %ld requests %ld port %ld/%ld down %ld up %ld "
+		 "results %ld state %d\n",
+		 what, (long)atomic_get(&dhcp_starts), (long)atomic_get(&discovers),
+		 (long)atomic_get(&requests), (long)atomic_get(&port_calls),
+		 (long)atomic_get(&port_offs), (long)atomic_get(&if_downs),
+		 (long)atomic_get(&if_ups), (long)atomic_get(&conn_results),
+		 sta->config.dhcpv4.state);
 	zexpect_equal(atomic_get(&dhcp_starts), starts, "%s: DHCPv4 starts", what);
 	zexpect_equal(atomic_get(&discovers), discover, "%s: DISCOVER messages", what);
 	zexpect_equal(atomic_get(&requests), request, "%s: REQUEST messages", what);
@@ -443,8 +511,8 @@ static void remote_disconnect(void)
 	net_if_dormant_on(sta);
 }
 
-/* Roam to the other access point and wait for the port to be authorized. */
-static void roam(void)
+/* Tell the supplicant to roam to the other access point. */
+static const uint8_t *roam_start(void)
 {
 	const uint8_t *b = net_if_get_link_addr(ap1)->addr;
 	char cmd[64];
@@ -454,9 +522,18 @@ static void roam(void)
 	}
 
 	k_sem_reset(&port_sem);
+	k_sem_reset(&assoc_sem);
 	snprintk(cmd, sizeof(cmd), "wpa_cli roam %02x:%02x:%02x:%02x:%02x:%02x", b[0], b[1], b[2],
 		 b[3], b[4], b[5]);
 	zassert_ok(shell_execute_cmd(shell_backend_dummy_get_ptr(), cmd), "%s", cmd);
+	return b;
+}
+
+/* Roam and wait for the port to be authorized. */
+static void roam(void)
+{
+	const uint8_t *b = roam_start();
+
 	zassert_ok(k_sem_take(&port_sem, EVENT_TIMEOUT), "Port not authorized after roam");
 	k_msleep(100);
 	zassert_mem_equal(sta_ctx->bssid, b, WIFI_MAC_ADDR_LEN, "Not on the other AP");
@@ -548,6 +625,11 @@ static void before(void *fixture)
 	atomic_clear(&fail_port);
 	atomic_clear(&delay_port);
 	atomic_clear(&mark_ft);
+	atomic_clear(&port_dormant);
+	atomic_clear(&reject_assoc);
+	atomic_clear(&ignore_assoc);
+	atomic_clear(&fail_assoc);
+	atomic_clear(&server_off);
 	lease_time = 200;
 	connect_start(PSK);
 	zassert_ok(k_sem_take(&conn_sem, EVENT_TIMEOUT), "No connect result");
@@ -564,6 +646,11 @@ static void after(void *fixture)
 
 	atomic_clear(&fail_port);
 	atomic_clear(&delay_port);
+	atomic_clear(&port_dormant);
+	atomic_clear(&reject_assoc);
+	atomic_clear(&ignore_assoc);
+	atomic_clear(&fail_assoc);
+	atomic_clear(&server_off);
 	(void)k_work_cancel_delayable(&port_work);
 	(void)net_mgmt(NET_REQUEST_WIFI_DISCONNECT, sta, NULL, 0);
 	k_msleep(1000);
@@ -573,6 +660,7 @@ ZTEST(wifi_dhcp_lifecycle, test_connect)
 {
 	connect_bound();
 	check_counts("connect", 1, 1, 1);
+	zexpect_equal(atomic_get(&conn_results), 1, "Connect results");
 }
 
 /* Without the option the client is the application's to start. */
@@ -738,6 +826,11 @@ static void check_roam(bool ft)
 	check_counts("roam", ROAM_STARTS, 0, ROAM_STARTS);
 	zassert_equal(sta->config.dhcpv4.state, NET_DHCPV4_BOUND, "No lease after roam");
 
+	/* The supplicant closes the port in a roam. That is not a disconnect. */
+	zexpect_true(atomic_get(&port_offs) > 0, "Port was not closed in the roam");
+	zexpect_equal(atomic_get(&if_downs), 0, "IF_DOWN events in the roam");
+	zexpect_equal(atomic_get(&if_ups), 0, "IF_UP events in the roam");
+
 	/* The roam must not be remembered in the next connection. */
 	disconnect();
 	clear_counts();
@@ -750,8 +843,121 @@ ZTEST(wifi_dhcp_lifecycle, test_roam)
 	check_roam(false);
 }
 
+ZTEST(wifi_dhcp_lifecycle, test_repeated_roam)
+{
+	connect_bound();
+	k_msleep(SETTLE_MS);
+
+	for (int i = 0; i < 4; i++) {
+		clear_counts();
+		roam();
+		check_counts("repeated roam", ROAM_STARTS, 0, ROAM_STARTS);
+		zexpect_equal(atomic_get(&if_downs), 0, "IF_DOWN events in the roam");
+		zassert_equal(sta->config.dhcpv4.state, NET_DHCPV4_BOUND, "No lease after roam");
+	}
+}
+
+/* With a driver that takes the interface down whenever the port is closed, the
+ * client asks for its address again on IF_UP, whatever the roaming policy is,
+ * and HostAP must not restart it on top of that.
+ */
+ZTEST(wifi_dhcp_lifecycle, test_roam_port_dormant)
+{
+	atomic_set(&port_dormant, 1);
+	connect_bound();
+	k_msleep(SETTLE_MS);
+	clear_counts();
+	roam();
+	check_counts("roam with a dormant port", 0, 0, 1);
+	zexpect_equal(atomic_get(&if_downs), 1, "IF_DOWN events");
+	zexpect_equal(atomic_get(&if_ups), 1, "IF_UP events");
+	zassert_equal(sta->config.dhcpv4.state, NET_DHCPV4_BOUND, "No lease after roam");
+}
+
+/* The new access point refuses the station, which connects again by itself. The
+ * link was lost, so this is a reconnect and not a roam.
+ */
+ZTEST(wifi_dhcp_lifecycle, test_roam_rejected)
+{
+	connect_bound();
+	k_msleep(SETTLE_MS);
+	clear_counts();
+	atomic_set(&reject_assoc, 1);
+	(void)roam_start();
+	zassert_ok(k_sem_take(&port_sem, EVENT_TIMEOUT), "Did not connect again");
+	zassert_equal(atomic_get(&reject_assoc), 0, "Association was not refused");
+	check_counts("refused roam", 0, 0, 1);
+	zexpect_equal(atomic_get(&if_downs), 1, "IF_DOWN events");
+	zexpect_equal(atomic_get(&if_ups), 1, "IF_UP events");
+	zassert_equal(sta->config.dhcpv4.state, NET_DHCPV4_BOUND, "No lease");
+}
+
+/* A refused first association must not make the next one look like a roam. */
+static void check_connect_retry(atomic_t *fault)
+{
+	atomic_set(fault, 1);
+	connect_bound();
+	zassert_equal(atomic_get(fault), 0, "Association did not fail");
+	zassert_true(atomic_get(&assoc_calls) >= 2, "Association was not repeated");
+	check_counts("connect after a failed association", 1, 1, 1);
+}
+
+ZTEST(wifi_dhcp_lifecycle, test_association_rejected)
+{
+	check_connect_retry(&reject_assoc);
+}
+
+ZTEST(wifi_dhcp_lifecycle, test_association_error)
+{
+	check_connect_retry(&fail_assoc);
+}
+
+ZTEST(wifi_dhcp_lifecycle, test_disconnect_during_roam)
+{
+	connect_bound();
+	k_msleep(SETTLE_MS);
+	clear_counts();
+	atomic_set(&ignore_assoc, 1);
+	(void)roam_start();
+	zassert_ok(k_sem_take(&assoc_sem, EVENT_TIMEOUT), "No association");
+	/* The supplicant reports this as a failed connect, and not as a
+	 * disconnect, so wait for the interface instead.
+	 */
+	zassert_ok(net_mgmt(NET_REQUEST_WIFI_DISCONNECT, sta, NULL, 0), "Disconnect failed");
+	k_msleep(500);
+	zassert_false(net_if_is_up(sta), "Interface is up while disconnected");
+	atomic_clear(&ignore_assoc);
+	check_counts("disconnect during roam", 0, 0, 0);
+	zexpect_equal(atomic_get(&if_downs), 1, "IF_DOWN events");
+
+	clear_counts();
+	connect_bound();
+	check_counts("reconnect after an interrupted roam", 0, 0, 1);
+}
+
+ZTEST(wifi_dhcp_lifecycle, test_disconnect_during_dhcp)
+{
+	atomic_set(&server_off, 1);
+	connect_start(PSK);
+	wait_connected();
+	if (!IS_ENABLED(CONFIG_WIFI_STA_AUTO_DHCPV4)) {
+		net_dhcpv4_start(sta);
+	}
+	k_msleep(SETTLE_MS);
+	zassert_true(atomic_get(&discovers) > 0, "No DISCOVER");
+	disconnect();
+	clear_counts();
+	check_counts("disconnected without a lease", 0, 0, 0);
+
+	atomic_clear(&server_off);
+	connect_bound();
+	check_counts("reconnect without a lease", 0, 1, 1);
+}
+
 ZTEST(wifi_dhcp_lifecycle, test_roam_ft_flag)
 {
+	Z_TEST_SKIP_IFDEF(CONFIG_TEST_NON_SME);
+
 	check_roam(true);
 }
 
@@ -780,6 +986,8 @@ ZTEST(wifi_dhcp_lifecycle, test_roam_port_failure)
 
 ZTEST(wifi_dhcp_lifecycle, test_roam_ft_flag_port_failure)
 {
+	Z_TEST_SKIP_IFDEF(CONFIG_TEST_NON_SME);
+
 	check_roam_port_failure(true);
 }
 

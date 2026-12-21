@@ -2166,6 +2166,8 @@ int airoc_wifi_wpa_supp_deauthenticate(void *if_priv, const char *addr, unsigned
 {
 	int ret = WHD_SUCCESS;
 	struct airoc_wifi_data *data = (struct airoc_wifi_data *)if_priv;
+	/* The link events that the requests below cause can clear the flag. */
+	bool was_connected = data->is_sta_connected;
 	scb_val_t scb_val;
 
 	os_memcpy(scb_val.ea.octet, addr, ETH_ALEN);
@@ -2186,7 +2188,7 @@ int airoc_wifi_wpa_supp_deauthenticate(void *if_priv, const char *addr, unsigned
 	/* The interface is shared with the access point, which must stay up when
 	 * there was no station connection to lose.
 	 */
-	if (data->is_sta_connected) {
+	if (was_connected) {
 		data->is_sta_connected = false;
 		net_if_dormant_on(data->iface);
 	}

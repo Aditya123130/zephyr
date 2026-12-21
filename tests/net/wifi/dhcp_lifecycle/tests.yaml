@@ -23,3 +23,20 @@ tests:
     tags:
       - wifi
       - net
+  net.wifi.dhcp_lifecycle.non_sme:
+    platform_allow:
+      - native_sim
+    extra_configs:
+      - CONFIG_TEST_NON_SME=y
+    tags:
+      - wifi
+      - net
+  net.wifi.dhcp_lifecycle.non_sme.skip_on_roam:
+    platform_allow:
+      - native_sim
+    extra_configs:
+      - CONFIG_TEST_NON_SME=y
+      - CONFIG_WIFI_NM_WPA_SUPPLICANT_SKIP_DHCP_ON_ROAMING=y
+    tags:
+      - wifi
+      - net

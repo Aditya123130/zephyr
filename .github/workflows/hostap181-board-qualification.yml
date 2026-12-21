@@ -18,19 +18,21 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # A: upstream main, unmodified. B: PR 124813 as published. C: PR 124813 with the requested changes, HostAP from its own west.yml.
+  # A: upstream main, unmodified. B: PR 124813 as published. C: PR 124813 with the requested changes, HostAP with the follow-up commits for PR 181.
   ZEPHYR_A: 0b2eef3fa26e079cbc33f09088ba6bdafaa8abfd
   ZEPHYR_B: fcb2c38d4d39d057b4179dfc05bd46e6fd857506
-  ZEPHYR_C: 744fa41f26c110043e31b6d790bb9c3f534bb4a4
+  ZEPHYR_C: dc70a73d2a530ece6f58c8edda5f0a75260027c1
   # Single commit with the device lookup fix, same change as PR 121937.
   ZEPHYR_DEVFIX: a9ef9a27c2227506c9462f4604c36c2eac307d0e
   # HostAP pinned by Zephyr, PR 181 candidate, PR 193 candidate.
   HOSTAP_PIN: 24ff52376456c47d0747f575d288269936c61d59
   HOSTAP_181: 51da6eaea3aebb730ea7d5f793132de8dccc9ff8
+  # PR 181 with the follow-up commits, from a validation branch of the hostap fork.
+  HOSTAP_FIX: 037b39522b633f43bed7c25f0486dcb17359fe0b
   HOSTAP_193: 4db87d29faa2799fec20c31dea46d1bc6b61e19b
   HOSTAP_193_BASE: 84a4c843792ffa0ee0b1091d43a587cd943abab9
-  # Tree of PR 193 cherry-picked onto PR 181; checked below.
-  HOSTAP_181_193_TREE: 35a1beba607ff5bbb3393cf7a1d455d8d7c3896b
+  # Tree of PR 193 cherry-picked onto HOSTAP_FIX; checked below.
+  HOSTAP_181_193_TREE: 4702ce22a8ce1cce3c95f259aac8394ceec4aaf5
   # PR 129411, source of the bflb change that goes with PR 193.
   ZEPHYR_129411: d0be2d9a9b03e67e75e26d3694e342ae3df839a2
 
@@ -58,6 +60,10 @@ jobs:
           - {id: whd-nosupp-spi-picow, tc: arm-zephyr-eabi, board: rpi_pico/rp2040/w, hal: 'hal_infineon hal_rpi_pico', args: ''}
           - {id: nxp-iw416-supp-reloc, tc: arm-zephyr-eabi, board: 'mimxrt1060_evk@C/mimxrt1062/qspi', hal: hal_nxp, args: '-DSHIELD=nxp_m2_1xk_wifi_bt -DCONFIG_WIFI_NM_WPA_SUPPLICANT=y -DCONFIG_NXP_WIFI_TC_RELOCATE=y'}
           - {id: nxp-iw416-supp-noreloc, tc: arm-zephyr-eabi, board: 'mimxrt1060_evk@C/mimxrt1062/qspi', hal: hal_nxp, args: '-DSHIELD=nxp_m2_1xk_wifi_bt -DCONFIG_WIFI_NM_WPA_SUPPLICANT=y -DCONFIG_CODE_DATA_RELOCATION_SRAM=n'}
+          - {id: esp32, tc: xtensa-espressif_esp32_zephyr-elf, board: esp32_devkitc/esp32/procpu, hal: hal_espressif, args: ''}
+          - {id: esp-hosted-mcu, tc: riscv64-zephyr-elf, board: esp32p4_function_ev_board/esp32p4/hpcore, hal: 'hal_espressif nanopb', args: ''}
+          - {id: esp-hosted, tc: arm-zephyr-eabi, board: arduino_portenta_c33, hal: 'hal_renesas nanopb', args: ''}
+          - {id: ameba-rtl8721f, tc: arm-zephyr-eabi, board: rtl8721f_evb, hal: hal_realtek, args: ''}
     steps:
       - name: Host tools
         run: |
@@ -87,11 +93,14 @@ jobs:
           west config manifest.group-filter -- +hal
           west update --narrow -o=--depth=1 cmsis cmsis_6 mbedtls tf-psa-crypto picolibc littlefs hostap ${{ matrix.hal }}
           pip -q install -r zephyr/scripts/requirements-base.txt
+          case "${{ matrix.id }}" in esp*|ameba*) pip -q install esptool grpcio-tools protobuf;; esac
           cd modules/lib/hostap
           test "$(git rev-parse HEAD)" = "$HOSTAP_PIN"
           git remote add up https://github.com/zephyrproject-rtos/hostap
           git fetch -q --depth 30 up refs/pull/181/head refs/pull/193/head
-          git checkout -q "$HOSTAP_181"
+          git fetch -q --depth 5 "https://github.com/${GITHUB_REPOSITORY_OWNER}/hostap" "$HOSTAP_FIX"
+          test "$(git rev-parse "$HOSTAP_FIX~2")" = "$HOSTAP_181"
+          git checkout -q "$HOSTAP_FIX"
           git -c user.name=validation -c user.email=validation@example.invalid \
             cherry-pick "$HOSTAP_193_BASE..$HOSTAP_193"
           test "$(git rev-parse 'HEAD^{tree}')" = "$HOSTAP_181_193_TREE"
@@ -124,7 +133,7 @@ jobs:
           echo "### ${{ matrix.id }} (\`${{ matrix.board }}\`)" >> "$GITHUB_STEP_SUMMARY"
           echo "| variant | result | flash | ram | driver/hostap warnings | first error |" >> "$GITHUB_STEP_SUMMARY"
           echo "|---|---|---|---|---|---|" >> "$GITHUB_STEP_SUMMARY"
-          # The manifest of the candidate must resolve to the HostAP revision under test.
+          # The manifest of the candidate names PR 181 and resolves to its published head for now.
           git -C zephyr checkout -q -f "$ZEPHYR_C"; west update --narrow hostap
           test "$(git -C modules/lib/hostap rev-parse HEAD)" = "$HOSTAP_181"
           echo "manifest of $ZEPHYR_C resolved hostap to $(git -C modules/lib/hostap rev-parse HEAD)" | tee -a sources.txt
@@ -149,7 +158,7 @@ jobs:
           }
           one A        "$ZEPHYR_A" "$HOSTAP_PIN" ""
           one B        "$ZEPHYR_B" "$HOSTAP_PIN" ""
-          one C        "$ZEPHYR_C" "$HOSTAP_181" ""
+          one C        "$ZEPHYR_C" "$HOSTAP_FIX" ""
           one C+193    "$ZEPHYR_C" int193 yes
           case "${{ matrix.id }}" in whd-supp-*) one C+193+devfix "$ZEPHYR_C" int193 fix;; esac
           cp sources.txt out/${{ matrix.id }}-sources.txt
